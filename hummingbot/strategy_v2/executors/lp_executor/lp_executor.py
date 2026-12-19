@@ -1,3 +1,4 @@
+import json
 import logging
 from decimal import Decimal
 from typing import Dict, List, Optional, Union
@@ -88,6 +89,14 @@ class LPExecutor(ExecutorBase):
         # observed on-chain at least once; before that, a not-found streak is far
         # more likely RPC lag on a just-created position than a real close.
         self._position_seen_onchain: bool = False
+        # Adoption bookkeeping. A position we bound to instead of minting has no
+        # ADD event, so its deposit baseline and the fees it had already accrued
+        # are captured here; consumers need both to separate pre-adoption fees
+        # from what this executor earned.
+        self._adopted: bool = False
+        self._adopted_at: Optional[float] = None
+        self._adopted_base_fee: Decimal = Decimal("0")
+        self._adopted_quote_fee: Decimal = Decimal("0")
         # Keep the executor lifecycle responsive while bounding the expensive
         # Gateway/RPC reads made by each active LP position. None makes the first
         # read immediate, including when a position has just been created.
@@ -142,10 +151,127 @@ class LPExecutor(ExecutorBase):
             f"(dex={self.lp_dex_name}, type={self.lp_trading_type})"
         )
 
+        # Adopt before the loop so the first tick already sees IN_RANGE /
+        # OUT_OF_RANGE. Leaving it to control_task would start from NOT_ACTIVE,
+        # whose branch calls _create_position — the one thing adoption must
+        # never do.
+        if self.config.adopt_position_address:
+            await self._adopt_existing_position()
+
         # Resolve swap_provider up front when the config already expects to unwind,
         # so a missing provider surfaces at start instead of mid-close-out.
         if not self.config.keep_position:
             await self._resolve_swap_provider()
+
+    async def _adopt_existing_position(self):
+        """Bind to an LP position that already exists on-chain.
+
+        The controller has confirmed this is the only position in its own pool
+        and handed over the address. Live bounds, amounts and fees come from
+        chain; nothing is deposited and no ADD event is emitted. Any failure is
+        raised (on_start turns it into FAILED and the controller HALTs naming
+        the NFT): "read failed" must never be treated as "no position", because
+        the fall-through would mint a second position on top of this one.
+        """
+        address = self.config.adopt_position_address
+        connector = self.connectors.get(self.config.connector_name)
+        if connector is None:
+            self.logger().error(
+                f"Cannot adopt {address}: connector {self.config.connector_name} not found")
+            raise RuntimeError(
+                f"Cannot adopt {address}: connector {self.config.connector_name} not found")
+
+        # Claim the address first: FAILED must still report it, so the
+        # controller halts instead of retrying an open.
+        self.lp_position_state.position_address = address
+
+        try:
+            position_info = await connector.get_position_info_fresh(
+                trading_pair=self.config.trading_pair,
+                dex_name=self.lp_dex_name,
+                trading_type=self.lp_trading_type,
+                position_address=address,
+            )
+        except Exception as e:  # noqa: BLE001 - any read failure is terminal here
+            self.logger().error(f"Adoption of {address} failed to read position info: {e}")
+            raise RuntimeError(f"Adoption of {address} failed to read position info: {e}") from e
+
+        if not position_info:
+            self.logger().error(
+                f"Adoption of {address} failed: Gateway definitively reports it does not exist")
+            raise RuntimeError(
+                f"Adoption of {address} failed: Gateway definitively reports it does not exist")
+
+        pool = str(getattr(position_info, "pool_address", "") or "").lower()
+        if pool and pool != str(self.config.pool_address).lower():
+            self.logger().error(
+                f"Adoption of {address} refused: it belongs to pool {pool}, "
+                f"not configured {self.config.pool_address}")
+            raise RuntimeError(f"Adoption of {address} refused: wrong pool {pool}")
+
+        lower_price = Decimal(str(position_info.lower_price))
+        upper_price = Decimal(str(position_info.upper_price))
+        base_amount = Decimal(str(position_info.base_token_amount))
+        quote_amount = Decimal(str(position_info.quote_token_amount))
+        base_fee = Decimal(str(position_info.base_fee_amount))
+        quote_fee = Decimal(str(position_info.quote_fee_amount))
+        current_price = Decimal(str(position_info.price))
+
+        if lower_price <= 0 or upper_price <= lower_price:
+            self.logger().error(
+                f"Adoption of {address} refused: invalid bounds "
+                f"[{lower_price}, {upper_price}]")
+            raise RuntimeError(f"Adoption of {address} refused: invalid bounds")
+        if base_amount <= 0 and quote_amount <= 0:
+            self.logger().error(
+                f"Adoption of {address} refused: position reports no liquidity")
+            raise RuntimeError(f"Adoption of {address} refused: no liquidity")
+
+        state = self.lp_position_state
+        state.base_amount = base_amount
+        state.quote_amount = quote_amount
+        state.base_fee = base_fee
+        state.quote_fee = quote_fee
+        state.lower_price = lower_price
+        state.upper_price = upper_price
+        state.initial_base_amount = base_amount
+        state.initial_quote_amount = quote_amount
+        state.add_mid_price = current_price
+        self._current_price = current_price
+        self._position_seen_onchain = True
+        self._position_not_found_count = 0
+        self._last_position_refresh_timestamp = self._strategy.current_timestamp
+
+        self._adopted = True
+        self._adopted_at = self._strategy.current_timestamp
+        self._adopted_base_fee = base_fee
+        self._adopted_quote_fee = quote_fee
+
+        # The close path books the net change against the ADD baselines. A
+        # position we adopted was already carrying its accrued fees, so putting
+        # them in the baseline keeps the close's net trade free of fees this
+        # executor never earned.
+        self._add_base_amount = base_amount + base_fee
+        self._add_quote_amount = quote_amount + quote_fee
+        self._add_order_id = None
+        self._add_tx_fee_quote = 0.0
+
+        state.update_state(current_price, self._strategy.current_timestamp)
+
+        self.logger().info(
+            "POSITION_ADOPTED " + json.dumps({
+                "position_address": address,
+                "pool_address": str(self.config.pool_address),
+                "state": state.state.value,
+                "current_price": str(current_price),
+                "lower_price": str(lower_price),
+                "upper_price": str(upper_price),
+                "base_amount": str(base_amount),
+                "quote_amount": str(quote_amount),
+                "base_fee": str(base_fee),
+                "quote_fee": str(quote_fee),
+                "adopted_at": self._adopted_at,
+            }, sort_keys=True, default=str))
 
     async def _resolve_swap_provider(self) -> bool:
         """Fill in swap_provider from the network default if it is not set.
@@ -1589,6 +1715,13 @@ class LPExecutor(ExecutorBase):
             # response data, so some figures above were never available for this position.
             "open_data_unavailable": self.lp_position_state.open_data_unavailable,
             "close_data_unavailable": self.lp_position_state.close_data_unavailable,
+            # Adoption marker: this executor bound to an existing NFT instead of
+            # minting one. The fee snapshot is what the position had already
+            # accrued at that moment; PnL/IL/LVR baselines start there.
+            "adopted": self._adopted,
+            "adopted_at": self._adopted_at,
+            "adopted_base_fee": float(self._adopted_base_fee),
+            "adopted_quote_fee": float(self._adopted_quote_fee),
         }
 
     # Required abstract methods from ExecutorBase

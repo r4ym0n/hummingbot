@@ -122,6 +122,15 @@ class LPExecutorConfig(ExecutorConfigBase):
     # Connector-specific params
     extra_params: Optional[Dict] = None  # e.g., {"strategyType": 0} for Meteora
 
+    # Adopt an LP position that already exists on-chain instead of minting one.
+    # A controller that finds exactly one position in its own pool at start
+    # (process restart, redeploy) sets this to that NFT's address. The executor
+    # then reads the live bounds, amounts and fees from chain and starts in
+    # IN_RANGE / OUT_OF_RANGE; it never calls add_liquidity on this path. The
+    # config's own bounds/amounts are still required (validation), but the chain
+    # values are what the executor tracks and manages.
+    adopt_position_address: Optional[str] = None
+
     # What to do when the executor closes *itself* (a limit price is hit).
     # A caller-initiated stop passes its own keep_position to early_stop(), which
     # overrides this. True: keep the round trip's net token change and record it
@@ -141,6 +150,8 @@ class LPExecutorConfig(ExecutorConfigBase):
         require_provider("swap_provider", self.swap_provider, required=False)
         require_non_empty("pool_address", self.pool_address)
         require_trading_pair("trading_pair", self.trading_pair)
+        if self.adopt_position_address is not None:
+            require_non_empty("adopt_position_address", self.adopt_position_address)
         require_positive("lower_price", self.lower_price)
         require_lower_than("lower_price", self.lower_price, "upper_price", self.upper_price)
         # The limit prices close the position once the price leaves the range, so a limit inside
