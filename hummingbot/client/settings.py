@@ -164,6 +164,12 @@ class ConnectorSetting(NamedTuple):
             # Connector will handle chain, network, and wallet internally
             params.update(connector_name=self.name)
             params.update(gateway_config=gateway_config)
+            # Bot-level wallet binding: hand the configured wallet to the connector.
+            # GatewayBase already accepts `address` (None = the chain's default wallet on
+            # Gateway), so this only wires the config value through.
+            wallet_address = getattr(gateway_config, "gateway_wallet_address", None)
+            if wallet_address:
+                params["address"] = wallet_address
         elif not self.is_sub_domain:
             params = api_keys
         else:
